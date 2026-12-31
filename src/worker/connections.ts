@@ -11,7 +11,7 @@ import type {
   SavedConnection,
 } from '../protocol'
 import { createQueryEngine, type RunOptions } from './query-engine'
-import { fitToBudget } from './schema-budget'
+import { fitSchemaTreeToBudget, fitToBudget } from './schema-budget'
 import {
   configOf,
   deleteSaved,
@@ -108,6 +108,25 @@ export function createConnections(orca: OrcaWorkerApi): Connections {
     return opened
   }
 
+  /**
+   * Runs a read-only catalog call on the cached session, reconnecting once if a previously
+   * open session was dropped by the server while idle.
+   */
+  async function withFreshFallback<T>(
+    ref: string,
+    run: (session: Session) => Promise<T>,
+  ): Promise<T> {
+    const hadCached = sessions.has(ref)
+    const session = await sessionFor(ref)
+    try {
+      return await run(session)
+    } catch (error) {
+      if (!hadCached) throw error
+      forget(ref)
+      return run(await sessionFor(ref))
+    }
+  }
+
   return {
     async list() {
       return {
@@ -137,10 +156,10 @@ export function createConnections(orca: OrcaWorkerApi): Connections {
       forget(ref)
     },
     async listObjects(ref) {
-      return (await sessionFor(ref)).listObjects()
+      return fitSchemaTreeToBudget(await withFreshFallback(ref, (s) => s.listObjects()))
     },
     async listColumns(ref) {
-      return fitToBudget(await (await sessionFor(ref)).listColumns())
+      return fitToBudget(await withFreshFallback(ref, (s) => s.listColumns()))
     },
     async dialect(ref) {
       return (await sessionFor(ref)).dialect

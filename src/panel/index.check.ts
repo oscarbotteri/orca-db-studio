@@ -90,7 +90,25 @@ const NEW_QUERY_QUESTION = {
   ],
 } satisfies NewQueryQuestion
 
+const LARGE_TREE: SchemaTree = {
+  schemas: Array.from({ length: 61 }, (_, i) => ({
+    name: `schema_${i}`,
+    objects: Array.from({ length: 150 }, (_, j) => ({
+      name: `table_${j}`,
+      kind: j % 2 === 0 ? ('table' as const) : ('view' as const),
+    })),
+  })),
+}
+
 export default defineCheck({
+  'large-tree': {
+    persisted: {
+      plugin: {
+        'explorer-expanded': [connectionKey(SHOP_DB.ref), schemaKey(SHOP_DB.ref, 'schema_0')],
+      },
+    },
+    requests: { 'connections.list': ALL, 'explorer.listObjects': LARGE_TREE },
+  },
   empty: {
     requests: { 'connections.list': { saved: [], worktrees: [] } },
   },

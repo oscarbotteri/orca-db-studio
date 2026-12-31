@@ -14,6 +14,8 @@ type MysqlConnection = ReturnType<MysqlModule['mysql']['createConnection']>
 const QUEUE_LIMIT = 1000
 /** ER_QUERY_INTERRUPTED: what the killed statement fails with. */
 const ER_QUERY_INTERRUPTED = 1317
+/** ER_UNKNOWN_SYSTEM_VARIABLE: StarRocks and older MySQL-compatible engines lack max_execution_time. */
+const ER_UNKNOWN_SYSTEM_VARIABLE = 1193
 const SYSTEM_SCHEMAS = ['information_schema', 'mysql', 'performance_schema', 'sys']
 
 function callbackQuery<T>(connection: MysqlConnection, sql: string): Promise<T> {
@@ -147,6 +149,7 @@ class MysqlSession implements Session {
 
   #connection: MysqlConnection
   #timeoutMs = 0
+  #timeoutMode: 'default' | 'query_timeout' | 'unsupported' = 'default'
   /** The query whose statement is on the server, which cancel may stop. */
   #running: string | undefined
 
@@ -199,16 +202,47 @@ class MysqlSession implements Session {
   }
 
   async #setTimeout(requested: number): Promise<void> {
+    if (this.#timeoutMode === 'unsupported') return
     // Whole milliseconds; anything unusable means no timeout.
     const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.trunc(requested) : 0
     if (timeoutMs === this.#timeoutMs) return
+    if (this.#timeoutMode === 'query_timeout') {
+      if (timeoutMs > 0) {
+        await callbackQuery(
+          this.#connection,
+          `SET SESSION query_timeout = ${Math.max(1, Math.ceil(timeoutMs / 1000))}`,
+        )
+      }
+      this.#timeoutMs = timeoutMs
+      return
+    }
     // MySQL counts milliseconds and limits SELECT only; MariaDB counts seconds and limits any statement.
     const setting =
       this.dialect === 'mariadb'
         ? `max_statement_time = ${timeoutMs / 1000}`
         : `max_execution_time = ${timeoutMs}`
-    await callbackQuery(this.#connection, `SET SESSION ${setting}`)
-    this.#timeoutMs = timeoutMs
+    try {
+      await callbackQuery(this.#connection, `SET SESSION ${setting}`)
+      this.#timeoutMs = timeoutMs
+    } catch (error) {
+      if ((error as { errno?: number }).errno !== ER_UNKNOWN_SYSTEM_VARIABLE) throw error
+      // MySQL-compatible engines like StarRocks use `query_timeout` (seconds) instead.
+      try {
+        if (timeoutMs > 0) {
+          await callbackQuery(
+            this.#connection,
+            `SET SESSION query_timeout = ${Math.max(1, Math.ceil(timeoutMs / 1000))}`,
+          )
+        }
+        this.#timeoutMode = 'query_timeout'
+        this.#timeoutMs = timeoutMs
+      } catch (fallbackError) {
+        if ((fallbackError as { errno?: number }).errno !== ER_UNKNOWN_SYSTEM_VARIABLE) {
+          throw fallbackError
+        }
+        this.#timeoutMode = 'unsupported'
+      }
+    }
   }
 
   async query(sql: string, opts: QueryOptions): Promise<QueryCursor> {

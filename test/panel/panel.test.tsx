@@ -3,6 +3,7 @@ import { set } from 'orca'
 import { hostError, mockHost, mount } from 'orca/testing'
 import { describe, expect, test } from 'vitest'
 import * as panel from '../../src/panel/index'
+import { MAX_TREE_ITEMS } from '../../src/panel/connections'
 import { workspaceQuestion } from '../../src/panel/state'
 import {
   type ConnectionEntry,
@@ -49,7 +50,27 @@ function treeItems(p: {
     label: string
     description?: string
     icon?: string
+    hasChildren?: boolean
+    disabled?: boolean
+    children?: {
+      key: string
+      label: string
+      hasChildren?: boolean
+      disabled?: boolean
+      children?: { key: string; label: string; disabled?: boolean }[]
+    }[]
   }[]
+}
+
+function countTreeItems(items: readonly { children?: readonly unknown[] }[]): number {
+  let count = 0
+  for (const item of items) {
+    count += 1
+    if (Array.isArray(item.children)) {
+      count += countTreeItems(item.children as { children?: readonly unknown[] }[])
+    }
+  }
+  return count
 }
 
 describe('connections list', () => {
@@ -111,6 +132,93 @@ describe('connections list', () => {
     expect(host.callsOf('plugin.request')).not.toContainEqual(
       expect.objectContaining({ name: 'connection.get' }),
     )
+  })
+
+  test('omits children of collapsed schemas so large databases stay within the Tree item budget', async () => {
+    const bigTree: SchemaTree = {
+      schemas: Array.from({ length: 61 }, (_, i) => ({
+        name: `db_${i}`,
+        objects: Array.from({ length: 150 }, (_, j) => ({
+          name: `table_${j}`,
+          kind: j % 2 === 0 ? 'table' : 'view',
+        })),
+      })),
+    }
+    const host = mockHost({
+      requests: {
+        'connections.list': { saved: [SHOP], worktrees: [] },
+        'explorer.listObjects': bigTree,
+      },
+    })
+    const p = await mount(panel, { host })
+    const tree = { role: 'tree' }
+    const connectionKey = JSON.stringify(['connection', SHOP.ref])
+    const schemaKey = JSON.stringify(['schema', SHOP.ref, 'db_0'])
+
+    await p.expand(tree, connectionKey)
+    expect(countTreeItems(treeItems(p))).toBe(1 + 61)
+    expect(treeItems(p)[0]?.children?.[0]?.hasChildren).toBe(true)
+    expect(treeItems(p)[0]?.children?.[0]?.children).toBeUndefined()
+
+    await p.expand(tree, schemaKey)
+    expect(countTreeItems(treeItems(p))).toBe(1 + 61 + 150)
+    expect(p.find({ text: /table_0/ })).not.toBeNull()
+
+    await p.collapse(tree, schemaKey)
+    expect(countTreeItems(treeItems(p))).toBe(1 + 61)
+  })
+
+  test('caps expanded schema objects below Orca Tree limit with a notice item', async () => {
+    const hugeSchema: SchemaTree = {
+      schemas: [
+        {
+          name: 'big',
+          objects: Array.from({ length: 2500 }, (_, i) => ({
+            name: `t_${i}`,
+            kind: 'table',
+          })),
+        },
+      ],
+    }
+    const host = mockHost({
+      requests: {
+        'connections.list': { saved: [SHOP], worktrees: [] },
+        'explorer.listObjects': hugeSchema,
+      },
+    })
+    const p = await mount(panel, { host })
+    const tree = { role: 'tree' }
+
+    await p.expand(tree, JSON.stringify(['connection', SHOP.ref]))
+    await p.expand(tree, JSON.stringify(['schema', SHOP.ref, 'big']))
+
+    expect(countTreeItems(treeItems(p))).toBeLessThanOrEqual(MAX_TREE_ITEMS)
+    expect(p.find({ text: /more objects not shown/ })).not.toBeNull()
+  })
+
+  test('retries explorer.listObjects when re-expanding a connection that failed', async () => {
+    let attempts = 0
+    const host = mockHost({
+      requests: {
+        'connections.list': { saved: [SHOP], worktrees: [] },
+        'explorer.listObjects': () => {
+          attempts += 1
+          if (attempts === 1) throw hostError('action_failed', 'connection lost')
+          return SHOP_TREE
+        },
+      },
+    })
+    const p = await mount(panel, { host })
+    const tree = { role: 'tree' }
+    const connectionKey = JSON.stringify(['connection', SHOP.ref])
+
+    await p.expand(tree, connectionKey)
+    expect(p.find({ text: /connection lost/ })).not.toBeNull()
+
+    await p.collapse(tree, connectionKey)
+    await p.expand(tree, connectionKey)
+    expect(attempts).toBe(2)
+    expect(p.find({ text: /main/ })).not.toBeNull()
   })
 })
 
