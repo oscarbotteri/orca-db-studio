@@ -1,16 +1,31 @@
 // One SQLite session, run in a worker_threads thread because node:sqlite is synchronous.
 // Loaded by Node directly, not by Orca's loader: erasable TypeScript only, type-only imports.
-import { closeSync, openSync, readSync, statSync } from 'node:fs'
-import type { StatementSync } from 'node:sqlite'
+import { accessSync, closeSync, constants, openSync, readSync, statSync } from 'node:fs'
+import type { SQLInputValue, StatementSync } from 'node:sqlite'
 import { DatabaseSync } from 'node:sqlite'
 import { parentPort, workerData } from 'node:worker_threads'
 import type { ColumnMeta, Row } from '../common/driver.ts'
-import type { ColumnTree, SchemaNode, SchemaTree, TableColumns } from '../common/schema.ts'
+import type {
+  ColumnTree,
+  RowUpdate,
+  SchemaNode,
+  SchemaTree,
+  TableColumns,
+  TableEditInfo,
+} from '../common/schema.ts'
 
 export interface ThreadOps {
   open: { input: Record<string, never>; output: null }
   listObjects: { input: Record<string, never>; output: SchemaTree }
   listColumns: { input: Record<string, never>; output: ColumnTree }
+  tableEditInfo: {
+    input: { schema: string | undefined; table: string }
+    output: TableEditInfo | null
+  }
+  applyUpdates: {
+    input: { schema: string; table: string; primaryKey: string[]; updates: RowUpdate[] }
+    output: { updatedRows: number }
+  }
   query: {
     input: { sql: string }
     output: {
@@ -126,6 +141,118 @@ function listColumns(): ColumnTree {
   return { defaultSchema: 'main', tables }
 }
 
+function isWritableFile(file: string): boolean {
+  try {
+    accessSync(file, constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function tableEditInfo(schema: string | undefined, table: string): TableEditInfo | null {
+  const targetSchema = schema || 'main'
+  const schemas = database()
+    .prepare('PRAGMA database_list')
+    .all()
+    .map((r) => String(r.name))
+  if (!schemas.includes(targetSchema)) return null
+
+  const found = database()
+    .prepare(
+      `SELECT name FROM ${quoteIdent(targetSchema)}.sqlite_schema
+        WHERE type = 'table' AND name = ?`,
+    )
+    .get(table)
+  if (!found) return null
+
+  const pragmaRows = database()
+    .prepare(`PRAGMA ${quoteIdent(targetSchema)}.table_info(${quoteIdent(table)})`)
+    .all()
+  const primaryKey = pragmaRows
+    .filter((r) => Number(r.pk) > 0)
+    .sort((a, b) => Number(a.pk) - Number(b.pk))
+    .map((r) => String(r.name))
+
+  return {
+    schema: targetSchema,
+    table,
+    primaryKey,
+    canUpdate: isWritableFile(path),
+    columns: pragmaRows.map((r) => ({
+      name: String(r.name),
+      type: String(r.type ?? ''),
+      nullable: Number(r.notnull) === 0,
+    })),
+  }
+}
+
+function toSqlParam(value: unknown): SQLInputValue {
+  if (value === null || value === undefined) return null
+  if (
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'bigint' ||
+    value instanceof Uint8Array
+  ) {
+    return value
+  }
+  if (typeof value === 'boolean') return value ? 1 : 0
+  return String(value)
+}
+
+function applyUpdates(
+  schema: string,
+  table: string,
+  primaryKey: string[],
+  updates: RowUpdate[],
+): { updatedRows: number } {
+  if (updates.length === 0) return { updatedRows: 0 }
+  if (primaryKey.length === 0) throw new Error('Cannot update rows without a primary key')
+  const conn = database()
+  const target = `${quoteIdent(schema)}.${quoteIdent(table)}`
+  conn.exec('BEGIN')
+  try {
+    let updatedRows = 0
+    for (const update of updates) {
+      if (update.changes.length === 0) continue
+      if (update.keyValues.length !== primaryKey.length) {
+        throw new Error('Primary key value count mismatch')
+      }
+      const params: SQLInputValue[] = []
+      const setClauses = update.changes.map((c) => {
+        params.push(toSqlParam(c.value))
+        return `${quoteIdent(c.column)} = ?`
+      })
+      const whereClauses = primaryKey.map((pk, i) => {
+        const val = update.keyValues[i]
+        if (val === null || val === undefined) {
+          throw new Error(`Primary key column "${pk}" is NULL`)
+        }
+        params.push(toSqlParam(val))
+        return `${quoteIdent(pk)} = ?`
+      })
+      const sql = `UPDATE ${target} SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' AND ')}`
+      const { changes } = conn.prepare(sql).run(...params)
+      if (Number(changes) !== 1) {
+        throw new Error(
+          `Expected to update 1 row in ${target}, matched ${Number(changes)}; changes rolled back`,
+        )
+      }
+      updatedRows += 1
+    }
+    conn.exec('COMMIT')
+    return { updatedRows }
+  } catch (error) {
+    try {
+      conn.exec('ROLLBACK')
+    } catch {
+      // Ignore rollback error if transaction already ended.
+    }
+    throw error
+  }
+}
+
 function query(sql: string): ThreadOps['query']['output'] {
   const statement: StatementSync = database().prepare(sql)
   const columns = statement.columns().map((c) => ({ name: c.name, type: c.type ?? '' }))
@@ -179,6 +306,14 @@ function handle(op: ThreadOp, input: unknown): unknown {
       return listObjects()
     case 'listColumns':
       return listColumns()
+    case 'tableEditInfo': {
+      const { schema, table } = input as ThreadOps['tableEditInfo']['input']
+      return tableEditInfo(schema, table)
+    }
+    case 'applyUpdates': {
+      const { schema, table, primaryKey, updates } = input as ThreadOps['applyUpdates']['input']
+      return applyUpdates(schema, table, primaryKey, updates)
+    }
     case 'query':
       return query((input as ThreadOps['query']['input']).sql)
     case 'fetch': {

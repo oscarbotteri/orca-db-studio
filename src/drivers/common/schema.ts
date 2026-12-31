@@ -36,6 +36,31 @@ export interface ColumnRow {
   column: string
 }
 
+/** Metadata about whether a table can be edited inline and how to identify rows. D1 */
+export interface TableEditColumn {
+  name: string
+  type: string
+  nullable: boolean
+}
+
+export interface TableEditInfo {
+  schema: string
+  table: string
+  /** Primary key columns in key order; empty when the table cannot be safely edited by key. */
+  primaryKey: string[]
+  /** Whether the active database user has UPDATE privilege on this table. */
+  canUpdate: boolean
+  columns: TableEditColumn[]
+}
+
+/** One row update targeting a single row by its primary key values. D1, D2 */
+export interface RowUpdate {
+  /** Primary key values in `primaryKey` order. */
+  keyValues: unknown[]
+  /** Column/value pairs to set on the target row (`null` sets SQL NULL). */
+  changes: { column: string; value: string | null }[]
+}
+
 /** One row per column, ordered by schema, table and position, folded into one entry per table. */
 export function groupColumns(rows: ColumnRow[]): TableColumns[] {
   const tables: TableColumns[] = []

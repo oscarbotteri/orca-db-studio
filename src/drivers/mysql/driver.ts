@@ -4,7 +4,14 @@
 import type { ConnectionOptions, FieldPacket } from 'mysql2'
 import type { ConnectionConfig, MysqlConfig } from '../common/config'
 import type { ColumnMeta, Driver, QueryCursor, QueryOptions, Row, Session } from '../common/driver'
-import { type ColumnRow, type ColumnTree, groupColumns, type SchemaTree } from '../common/schema'
+import {
+  type ColumnRow,
+  type ColumnTree,
+  groupColumns,
+  type RowUpdate,
+  type SchemaTree,
+  type TableEditInfo,
+} from '../common/schema'
 import { formatSize } from '../common/utils'
 
 type MysqlModule = typeof import('../../../vendor/mysql2.js')
@@ -14,15 +21,58 @@ type MysqlConnection = ReturnType<MysqlModule['mysql']['createConnection']>
 const QUEUE_LIMIT = 1000
 /** ER_QUERY_INTERRUPTED: what the killed statement fails with. */
 const ER_QUERY_INTERRUPTED = 1317
+/** ER_UNKNOWN_SYSTEM_VARIABLE: StarRocks and older MySQL-compatible engines lack max_execution_time. */
+const ER_UNKNOWN_SYSTEM_VARIABLE = 1193
 const SYSTEM_SCHEMAS = ['information_schema', 'mysql', 'performance_schema', 'sys']
 
-function callbackQuery<T>(connection: MysqlConnection, sql: string): Promise<T> {
+function callbackQuery<T>(
+  connection: MysqlConnection,
+  sql: string,
+  params?: unknown[],
+): Promise<T> {
   return new Promise((resolve, reject) => {
-    connection.query(sql, (error: Error | null, result: unknown) => {
+    const handler = (error: Error | null, result: unknown) => {
       if (error) reject(error)
       else resolve(result as T)
-    })
+    }
+    if (params !== undefined) connection.query(sql, params, handler)
+    else connection.query(sql, handler)
   })
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Parses `SHOW GRANTS` lines from MySQL, MariaDB and StarRocks to check UPDATE permission. */
+function grantsAllowUpdate(
+  rows: Record<string, unknown>[],
+  schema: string,
+  table: string,
+): boolean {
+  const s = escapeRegExp(schema)
+  const t = escapeRegExp(table)
+  const scopePatterns = [
+    /\bON\s+\*\.\*/i,
+    /\bON\s+ALL\s+DATABASES\b/i,
+    new RegExp(`\\bON\\s+[\`"]?${s}[\`"]?\\.\\*`, 'i'),
+    new RegExp(`\\bON\\s+[\`"]?${s}[\`"]?\\.[\`"]?${t}[\`"]?(?:\\s|$|,)`, 'i'),
+    new RegExp(`\\bON\\s+(?:ALL\\s+TABLES\\s+IN\\s+)?DATABASE\\s+[\`"]?${s}[\`"]?(?:\\s|$|,)`, 'i'),
+    new RegExp(`\\bON\\s+TABLE\\s+[\`"]?${s}[\`"]?\\.[\`"]?${t}[\`"]?(?:\\s|$|,)`, 'i'),
+  ]
+  for (const row of rows) {
+    const grant =
+      typeof row.Grants === 'string'
+        ? row.Grants
+        : Object.values(row).find((v): v is string => typeof v === 'string')
+    if (!grant) continue
+    // StarRocks built-in admin roles (`GRANT 'root' TO ...` / `GRANT 'db_admin' TO ...`).
+    if (/\bGRANT\s+['`"]?(?:root|db_admin)['`"]?\s+TO\b/i.test(grant)) return true
+    const head = grant.split(/\bON\b/i)[0] ?? ''
+    const hasPriv = /\b(?:ALL(?:\s+PRIVILEGES)?|UPDATE)\b/i.test(head)
+    if (hasPriv && scopePatterns.some((pattern) => pattern.test(grant))) return true
+  }
+  return false
 }
 
 function connectTo(
@@ -147,6 +197,7 @@ class MysqlSession implements Session {
 
   #connection: MysqlConnection
   #timeoutMs = 0
+  #timeoutMode: 'default' | 'query_timeout' | 'unsupported' = 'default'
   /** The query whose statement is on the server, which cancel may stop. */
   #running: string | undefined
 
@@ -198,17 +249,180 @@ class MysqlSession implements Session {
     return { defaultSchema: current?.schema ?? '', tables: groupColumns(rows) }
   }
 
+  async tableEditInfo(schema: string | undefined, table: string): Promise<TableEditInfo | null> {
+    let targetSchema = schema
+    if (!targetSchema) {
+      const [current] = await callbackQuery<{ db: string | null }[]>(
+        this.#connection,
+        'SELECT DATABASE() AS db',
+      )
+      targetSchema = current?.db ?? undefined
+    }
+    if (!targetSchema) return null
+
+    const tables = await callbackQuery<{ schema: string; table: string; type: string }[]>(
+      this.#connection,
+      `SELECT table_schema AS \`schema\`, table_name AS \`table\`, table_type AS \`type\`
+         FROM information_schema.tables
+        WHERE table_schema = ? AND table_name = ?`,
+      [targetSchema, table],
+    )
+    const found = tables[0]
+    if (found?.type !== 'BASE TABLE') return null
+
+    const columns = await callbackQuery<
+      { name: string; type: string; nullable: string; columnKey: string | null }[]
+    >(
+      this.#connection,
+      `SELECT column_name AS name, data_type AS type, is_nullable AS nullable,
+              column_key AS columnKey
+         FROM information_schema.columns
+        WHERE table_schema = ? AND table_name = ?
+        ORDER BY ordinal_position`,
+      [found.schema, found.table],
+    )
+
+    let primaryKey: string[] = []
+    try {
+      const pkRows = await callbackQuery<{ col: string }[]>(
+        this.#connection,
+        `SELECT column_name AS col
+           FROM information_schema.key_column_usage
+          WHERE table_schema = ? AND table_name = ? AND constraint_name = 'PRIMARY'
+          ORDER BY ordinal_position`,
+        [found.schema, found.table],
+      )
+      primaryKey = pkRows.map((r) => r.col)
+    } catch {
+      // StarRocks and some MySQL-compatible engines may not expose key_column_usage.
+    }
+    if (primaryKey.length === 0) {
+      primaryKey = columns.filter((c) => c.columnKey === 'PRI').map((c) => c.name)
+    }
+
+    let canUpdate = true
+    try {
+      const grantRows = await callbackQuery<Record<string, unknown>[]>(
+        this.#connection,
+        'SHOW GRANTS',
+      )
+      if (grantRows.length > 0) {
+        canUpdate = grantsAllowUpdate(grantRows, found.schema, found.table)
+      }
+    } catch {
+      // If the server restricts SHOW GRANTS, let the database enforce privileges on UPDATE.
+    }
+
+    return {
+      schema: found.schema,
+      table: found.table,
+      primaryKey,
+      canUpdate,
+      columns: columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        nullable: c.nullable.toUpperCase() === 'YES',
+      })),
+    }
+  }
+
+  async applyUpdates(
+    schema: string,
+    table: string,
+    primaryKey: string[],
+    updates: RowUpdate[],
+  ): Promise<{ updatedRows: number }> {
+    if (updates.length === 0) return { updatedRows: 0 }
+    if (primaryKey.length === 0) throw new Error('Cannot update rows without a primary key')
+    const target = `${this.quoteIdent(schema)}.${this.quoteIdent(table)}`
+
+    let inTransaction = false
+    try {
+      await callbackQuery(this.#connection, 'BEGIN')
+      inTransaction = true
+    } catch {
+      // Engines like StarRocks do not support multi-statement BEGIN/COMMIT for DML.
+    }
+
+    try {
+      let updatedRows = 0
+      for (const update of updates) {
+        if (update.changes.length === 0) continue
+        if (update.keyValues.length !== primaryKey.length) {
+          throw new Error('Primary key value count mismatch')
+        }
+        const params: unknown[] = []
+        const setClauses = update.changes.map((c) => {
+          params.push(c.value)
+          return `${this.quoteIdent(c.column)} = ?`
+        })
+        const whereClauses = primaryKey.map((pk, i) => {
+          const val = update.keyValues[i]
+          if (val === null || val === undefined) {
+            throw new Error(`Primary key column "${pk}" is NULL`)
+          }
+          params.push(val)
+          return `${this.quoteIdent(pk)} = ?`
+        })
+        const sql = `UPDATE ${target} SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' AND ')}`
+        const res = await callbackQuery<{ affectedRows?: number }>(this.#connection, sql, params)
+        if (inTransaction && res.affectedRows !== 1) {
+          throw new Error(
+            `Expected to update 1 row in ${target}, matched ${res.affectedRows ?? 0}; changes rolled back`,
+          )
+        }
+        updatedRows += 1
+      }
+      if (inTransaction) await callbackQuery(this.#connection, 'COMMIT')
+      return { updatedRows }
+    } catch (error) {
+      if (inTransaction) await callbackQuery(this.#connection, 'ROLLBACK').catch(() => undefined)
+      throw error
+    }
+  }
+
   async #setTimeout(requested: number): Promise<void> {
+    if (this.#timeoutMode === 'unsupported') return
     // Whole milliseconds; anything unusable means no timeout.
     const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.trunc(requested) : 0
     if (timeoutMs === this.#timeoutMs) return
+    if (this.#timeoutMode === 'query_timeout') {
+      if (timeoutMs > 0) {
+        await callbackQuery(
+          this.#connection,
+          `SET SESSION query_timeout = ${Math.max(1, Math.ceil(timeoutMs / 1000))}`,
+        )
+      }
+      this.#timeoutMs = timeoutMs
+      return
+    }
     // MySQL counts milliseconds and limits SELECT only; MariaDB counts seconds and limits any statement.
     const setting =
       this.dialect === 'mariadb'
         ? `max_statement_time = ${timeoutMs / 1000}`
         : `max_execution_time = ${timeoutMs}`
-    await callbackQuery(this.#connection, `SET SESSION ${setting}`)
-    this.#timeoutMs = timeoutMs
+    try {
+      await callbackQuery(this.#connection, `SET SESSION ${setting}`)
+      this.#timeoutMs = timeoutMs
+    } catch (error) {
+      if ((error as { errno?: number }).errno !== ER_UNKNOWN_SYSTEM_VARIABLE) throw error
+      // MySQL-compatible engines like StarRocks use `query_timeout` (seconds) instead.
+      try {
+        if (timeoutMs > 0) {
+          await callbackQuery(
+            this.#connection,
+            `SET SESSION query_timeout = ${Math.max(1, Math.ceil(timeoutMs / 1000))}`,
+          )
+        }
+        this.#timeoutMode = 'query_timeout'
+        this.#timeoutMs = timeoutMs
+      } catch (fallbackError) {
+        if ((fallbackError as { errno?: number }).errno !== ER_UNKNOWN_SYSTEM_VARIABLE) {
+          throw fallbackError
+        }
+        this.#timeoutMode = 'unsupported'
+      }
+    }
   }
 
   async query(sql: string, opts: QueryOptions): Promise<QueryCursor> {

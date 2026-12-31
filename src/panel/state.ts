@@ -64,10 +64,16 @@ export async function refreshConnections(): Promise<void> {
   set(connections, await load(() => plugin.request('connections.list')))
 }
 
+/** Monotonic token per connection ref so stale in-flight loads never overwrite newer state. */
+const loadTokens = new Map<string, number>()
+
 export async function loadObjects(ref: string): Promise<void> {
+  const token = (loadTokens.get(ref) ?? 0) + 1
+  loadTokens.set(ref, token)
   const loading: Loadable<SchemaTree> = { status: 'loading' }
   update(objects, (all) => ({ ...all, [ref]: loading }))
   const state = await load(() => plugin.request('explorer.listObjects', { ref }))
+  if (loadTokens.get(ref) !== token) return
   update(objects, (all) => ({ ...all, [ref]: state }))
 }
 
@@ -83,6 +89,7 @@ export function loadExpandedObjects(): void {
 
 /** Drops what the explorer loaded for a connection that was edited or deleted. */
 export function forgetObjects(ref: string): void {
+  loadTokens.set(ref, (loadTokens.get(ref) ?? 0) + 1)
   update(objects, ({ [ref]: _gone, ...rest }) => rest)
 }
 
@@ -95,7 +102,17 @@ export function toggle(key: string, isExpanded: boolean): void {
   update(expanded, (keys) =>
     isExpanded ? [...new Set([...keys, key])] : keys.filter((k) => k !== key),
   )
-  if (isExpanded) loadExpandedObjects()
+  if (isExpanded) {
+    const parts = parseKey(key)
+    if (parts?.[0] === 'connection' && typeof parts[1] === 'string') {
+      const state = read(objects)[parts[1]]
+      if (state?.status === 'error') {
+        void loadObjects(parts[1])
+        return
+      }
+    }
+    loadExpandedObjects()
+  }
 }
 
 export async function loadFoundFiles(): Promise<void> {

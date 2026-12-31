@@ -14,12 +14,13 @@ import {
   type TreeItem,
 } from 'orca'
 import { panelDescription } from '../environment-label'
-import type { ConnectionEntry, SchemaNode } from '../protocol'
+import type { ConnectionEntry, SchemaNode, SchemaTree } from '../protocol'
 import { editError, openEditForm, openNewForm } from './connection-form-state'
 import {
   connectionKey,
   connections,
   expanded,
+  type Loadable,
   objects,
   openError,
   openTable,
@@ -30,6 +31,9 @@ import {
   treeKey,
 } from './state'
 import { WorkspacePicker } from './workspace-picker'
+
+/** Orca's Tree caps total items across the whole tree at 2000; stay safely below it. */
+export const MAX_TREE_ITEMS = 1900
 
 /** Tree key of a table, which carries what opening it needs. */
 function objectKey(ref: string, schema: string, table: string): string {
@@ -46,42 +50,115 @@ function tableOfKey(key: string): TableRef | undefined {
   return { ref, schema, table }
 }
 
-function schemaItem(ref: string, schema: SchemaNode): TreeItem {
-  return {
-    key: schemaKey(ref, schema.name),
-    label: schema.name,
-    icon: 'layers',
-    children: schema.objects.map((object) => ({
+function buildTreeItems(
+  entries: ConnectionEntry[],
+  allObjects: Record<string, Loadable<SchemaTree>>,
+  open: ReadonlySet<string>,
+): TreeItem[] {
+  // Reserve slots for every top-level connection row first so the list itself always renders.
+  let remaining = Math.max(0, MAX_TREE_ITEMS - entries.length)
+
+  // Reserve slots for schema/error rows of every expanded connection before spending budget on
+  // individual table/view rows of expanded schemas.
+  const connectionSchemas = new Map<string, { schemas: SchemaNode[]; omittedSchemas: number }>()
+  for (const entry of entries) {
+    if (!open.has(connectionKey(entry.ref))) continue
+    const state = allObjects[entry.ref]
+    if (state?.status === 'error') {
+      if (remaining > 0) remaining -= 1
+      continue
+    }
+    if (state?.status !== 'loaded') continue
+    const all = state.value.schemas
+    if (all.length <= remaining) {
+      connectionSchemas.set(entry.ref, { schemas: all, omittedSchemas: 0 })
+      remaining -= all.length
+    } else if (remaining >= 1) {
+      const shown = remaining - 1
+      connectionSchemas.set(entry.ref, {
+        schemas: all.slice(0, shown),
+        omittedSchemas: all.length - shown,
+      })
+      remaining = 0
+    } else {
+      connectionSchemas.set(entry.ref, { schemas: [], omittedSchemas: 0 })
+    }
+  }
+
+  function schemaItem(ref: string, schema: SchemaNode): TreeItem {
+    const key = schemaKey(ref, schema.name)
+    const base: TreeItem = { key, label: schema.name, icon: 'layers' }
+    if (schema.objects.length === 0) return base
+    if (!open.has(key)) return { ...base, hasChildren: true }
+
+    let visible = schema.objects
+    let omitted = 0
+    if (visible.length > remaining) {
+      if (remaining >= 1) {
+        const take = remaining - 1
+        omitted = visible.length - take
+        visible = visible.slice(0, take)
+        remaining = 0
+      } else {
+        visible = []
+      }
+    } else {
+      remaining -= visible.length
+    }
+
+    const children: TreeItem[] = visible.map((object) => ({
       key: objectKey(ref, schema.name, object.name),
       label: object.name,
       icon: object.kind === 'view' ? 'file-text' : 'file',
       ...(object.kind === 'view' ? { description: 'view' } : {}),
-    })),
-  }
-}
-
-function connectionItem(entry: ConnectionEntry): TreeItem {
-  const worktree = entry.origin === 'worktree'
-  const item = {
-    key: connectionKey(entry.ref),
-    label: entry.name,
-    description: panelDescription(entry),
-    icon: worktree ? ('branch' as const) : ('database' as const),
-  }
-  const state = read(objects)[entry.ref]
-  if (state?.status === 'loaded') {
-    return { ...item, children: state.value.schemas.map((s) => schemaItem(entry.ref, s)) }
-  }
-  if (state?.status === 'error') {
-    const error = {
-      key: treeKey('error', entry.ref),
-      label: state.error,
-      icon: 'error' as const,
-      disabled: true,
+    }))
+    if (omitted > 0) {
+      children.push({
+        key: treeKey('truncated', ref, schema.name),
+        label: `… ${omitted} more objects not shown (collapse other schemas to view)`,
+        icon: 'info',
+        disabled: true,
+      })
     }
-    return { ...item, children: [error] }
+    return { ...base, children }
   }
-  return { ...item, hasChildren: true }
+
+  return entries.map((entry): TreeItem => {
+    const worktree = entry.origin === 'worktree'
+    const key = connectionKey(entry.ref)
+    const item = {
+      key,
+      label: entry.name,
+      description: panelDescription(entry),
+      icon: worktree ? ('branch' as const) : ('database' as const),
+    }
+    if (!open.has(key)) return { ...item, hasChildren: true }
+
+    const state = allObjects[entry.ref]
+    if (state?.status === 'loaded') {
+      const slice = connectionSchemas.get(entry.ref) ?? { schemas: [], omittedSchemas: 0 }
+      const children = slice.schemas.map((s) => schemaItem(entry.ref, s))
+      if (slice.omittedSchemas > 0) {
+        children.push({
+          key: treeKey('truncated-schemas', entry.ref),
+          label: `… ${slice.omittedSchemas} more schemas not shown`,
+          icon: 'info',
+          disabled: true,
+        })
+      }
+      return { ...item, children }
+    }
+    if (state?.status === 'error') {
+      const error: TreeItem = {
+        key: treeKey('error', entry.ref),
+        label: state.error,
+        icon: 'error',
+        disabled: true,
+      }
+      return { ...item, children: [error] }
+    }
+    return { ...item, hasChildren: true }
+  })
 }
 
 function connectionOfKey(key: string): string | undefined {
@@ -94,11 +171,13 @@ interface ConnectionTreeProps {
 }
 
 function ConnectionTree({ entries }: ConnectionTreeProps) {
+  const expandedKeys = read(expanded)
+  const items = buildTreeItems(entries, read(objects), new Set(expandedKeys))
   return (
     <Tree
       label="Connections"
-      items={entries.map(connectionItem)}
-      expanded={read(expanded)}
+      items={items}
+      expanded={expandedKeys}
       onToggle={({ key, expanded: isExpanded }) => toggle(key, isExpanded)}
       onAction={({ key }) => {
         const table = tableOfKey(key)

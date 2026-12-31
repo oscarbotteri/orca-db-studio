@@ -1,6 +1,7 @@
 // Seam A: the driver contract, written once against the driver interface and run on every engine.
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import type { Row, Session } from '../../src/drivers'
+import { buildFilteredSql } from '../../src/worker/filter-sql'
 
 export interface ContractTarget {
   /** A session on an empty database. */
@@ -101,6 +102,85 @@ export function driverContract(name: string, target: ContractTarget): void {
       expect((await failure)?.message).toMatch(/cancel/i)
       // Not compared to a literal: engines type a bare 1 differently.
       expect(await run(session, 'SELECT 1')).toHaveLength(1)
+    })
+
+    test('inspects primary key and UPDATE permission for tables, returning null for views', async () => {
+      const schemaName = typeof target.schema === 'function' ? target.schema() : target.schema
+      const info = await session.tableEditInfo(schemaName, 'items')
+      expect(info).toMatchObject({
+        schema: schemaName,
+        table: 'items',
+        primaryKey: ['id'],
+        canUpdate: true,
+      })
+      expect(info?.columns.map((c) => c.name)).toEqual(['id', 'name'])
+      expect(await session.tableEditInfo(schemaName, 'item_names')).toBeNull()
+    })
+
+    test('applies row updates in a transaction and rolls back if any row is missing', async () => {
+      const schemaName = typeof target.schema === 'function' ? target.schema() : target.schema
+      await run(session, "INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')")
+
+      const applied = await session.applyUpdates(
+        schemaName,
+        'items',
+        ['id'],
+        [
+          { keyValues: [1], changes: [{ column: 'name', value: 'alpha-updated' }] },
+          { keyValues: [2], changes: [{ column: 'name', value: null }] },
+        ],
+      )
+      expect(applied).toEqual({ updatedRows: 2 })
+      expect(await run(session, 'SELECT id, name FROM items ORDER BY id')).toEqual([
+        [1, 'alpha-updated'],
+        [2, null],
+      ])
+
+      await expect(
+        session.applyUpdates(
+          schemaName,
+          'items',
+          ['id'],
+          [
+            { keyValues: [1], changes: [{ column: 'name', value: 'should-rollback' }] },
+            { keyValues: [999], changes: [{ column: 'name', value: 'missing-row' }] },
+          ],
+        ),
+      ).rejects.toThrow(/matched 0/)
+      // The first update in the failed batch was rolled back.
+      expect(await run(session, 'SELECT name FROM items WHERE id = 1')).toEqual([['alpha-updated']])
+    })
+
+    test('filters full table rows with case-insensitive fuzzy SQL across engines', async () => {
+      await run(
+        session,
+        "INSERT INTO items (id, name) VALUES (1, 'Alpha_100%'), (2, 'beta test'), (3, NULL)",
+      )
+      const baseSql = `SELECT id, name FROM ${session.quoteIdent('items')} ORDER BY id LIMIT 1`
+
+      const fuzzySql = buildFilteredSql(
+        baseSql,
+        [{ column: 'name', value: 'BETA' }],
+        session.dialect,
+        (col) => session.quoteIdent(col),
+      )
+      expect(await run(session, fuzzySql)).toEqual([[2, 'beta test']])
+
+      const specialSql = buildFilteredSql(
+        baseSql,
+        [{ column: 'name', value: '100%' }],
+        session.dialect,
+        (col) => session.quoteIdent(col),
+      )
+      expect(await run(session, specialSql)).toEqual([[1, 'Alpha_100%']])
+
+      const nullSql = buildFilteredSql(
+        baseSql,
+        [{ column: 'name', value: 'is null' }],
+        session.dialect,
+        (col) => session.quoteIdent(col),
+      )
+      expect(await run(session, nullSql)).toEqual([[3, null]])
     })
   })
 }

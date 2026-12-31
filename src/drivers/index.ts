@@ -21,9 +21,12 @@ export type {
 export type {
   ColumnTree,
   DbObject,
+  RowUpdate,
   SchemaNode,
   SchemaTree,
   TableColumns,
+  TableEditColumn,
+  TableEditInfo,
 } from './common/schema'
 export { formatSize } from './common/utils'
 

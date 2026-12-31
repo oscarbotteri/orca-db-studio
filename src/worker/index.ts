@@ -69,6 +69,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     registry.releaseQuery(documentId)
     return {}
   })
+  orca.panels.handle('table.editContext', ({ ref, sql, documentId }) =>
+    registry.tableEditContext(ref, sql, documentId),
+  )
+  orca.panels.handle(
+    'table.previewUpdates',
+    ({ ref, documentId, schema, table, primaryKey, edits }) =>
+      registry.previewTableUpdates(ref, documentId, schema, table, primaryKey, edits),
+  )
+  orca.panels.handle(
+    'table.applyUpdates',
+    ({ ref, documentId, schema, table, primaryKey, edits }) =>
+      registry.applyTableUpdates(ref, documentId, schema, table, primaryKey, edits),
+  )
+  orca.panels.handle('table.filterQuery', async ({ ref, sql, documentId, filters }) => {
+    const rowLimit = clampSetting(
+      await orca.settings.get('rowLimit'),
+      RESULT_CEILING_ROWS,
+      DEFAULT_ROW_LIMIT,
+    )
+    const seconds = clampSetting(
+      await orca.settings.get('queryTimeoutSeconds'),
+      MAX_TIMEOUT_SECONDS,
+      DEFAULT_TIMEOUT_SECONDS,
+    )
+    return registry.filterQuery(ref, sql, filters, {
+      documentId,
+      rowLimit,
+      timeoutMs: seconds * 1000,
+    })
+  })
 
   // Workers cannot open a panel: an open panel hears the event, a closed one finds the request in
   // storage when it opens. X3

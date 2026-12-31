@@ -4,7 +4,14 @@
 import type { ClientConfig, FieldDef } from 'pg'
 import type { ConnectionConfig, PostgresConfig } from '../common/config'
 import type { ColumnMeta, Driver, QueryCursor, QueryOptions, Row, Session } from '../common/driver'
-import { type ColumnRow, type ColumnTree, groupColumns, type SchemaTree } from '../common/schema'
+import {
+  type ColumnRow,
+  type ColumnTree,
+  groupColumns,
+  type RowUpdate,
+  type SchemaTree,
+  type TableEditInfo,
+} from '../common/schema'
 import { formatSize } from '../common/utils'
 
 type PgModule = typeof import('../../../vendor/pg.js')
@@ -163,6 +170,113 @@ class PostgresSession implements Session {
       'SELECT current_schema() AS schema',
     )
     return { defaultSchema: current.rows[0]?.schema ?? '', tables: groupColumns(rows) }
+  }
+
+  async tableEditInfo(schema: string | undefined, table: string): Promise<TableEditInfo | null> {
+    let targetSchema = schema
+    if (!targetSchema) {
+      const current = await this.#client.query<{ schema: string | null }>(
+        'SELECT current_schema() AS schema',
+      )
+      targetSchema = current.rows[0]?.schema ?? undefined
+    }
+    if (!targetSchema) return null
+
+    const tableRes = await this.#client.query<{
+      schema: string
+      table: string
+      can_update: boolean
+    }>(
+      `SELECT n.nspname AS schema, c.relname AS "table",
+              has_table_privilege(current_user, c.oid, 'UPDATE') AS can_update
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')`,
+      [targetSchema, table],
+    )
+    const found = tableRes.rows[0]
+    if (!found) return null
+
+    const pkRes = await this.#client.query<{ col: string }>(
+      `SELECT a.attname AS col
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+        WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
+        ORDER BY k.ord`,
+      [found.schema, found.table],
+    )
+    const colRes = await this.#client.query<{ name: string; type: string; nullable: boolean }>(
+      `SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type,
+              NOT a.attnotnull AS nullable
+         FROM pg_attribute a
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum`,
+      [found.schema, found.table],
+    )
+
+    return {
+      schema: found.schema,
+      table: found.table,
+      primaryKey: pkRes.rows.map((r) => r.col),
+      canUpdate: Boolean(found.can_update),
+      columns: colRes.rows.map((c) => ({
+        name: c.name,
+        type: c.type,
+        nullable: Boolean(c.nullable),
+      })),
+    }
+  }
+
+  async applyUpdates(
+    schema: string,
+    table: string,
+    primaryKey: string[],
+    updates: RowUpdate[],
+  ): Promise<{ updatedRows: number }> {
+    if (updates.length === 0) return { updatedRows: 0 }
+    if (primaryKey.length === 0) throw new Error('Cannot update rows without a primary key')
+    const target = `${this.quoteIdent(schema)}.${this.quoteIdent(table)}`
+    await this.#client.query('BEGIN')
+    try {
+      let updatedRows = 0
+      for (const update of updates) {
+        if (update.changes.length === 0) continue
+        if (update.keyValues.length !== primaryKey.length) {
+          throw new Error('Primary key value count mismatch')
+        }
+        const params: unknown[] = []
+        const setClauses = update.changes.map((c) => {
+          params.push(c.value)
+          return `${this.quoteIdent(c.column)} = $${params.length}`
+        })
+        const whereClauses = primaryKey.map((pk, i) => {
+          const val = update.keyValues[i]
+          if (val === null || val === undefined) {
+            throw new Error(`Primary key column "${pk}" is NULL`)
+          }
+          params.push(val)
+          return `${this.quoteIdent(pk)} = $${params.length}`
+        })
+        const sql = `UPDATE ${target} SET ${setClauses.join(', ')} WHERE ${whereClauses.join(' AND ')}`
+        const res = await this.#client.query(sql, params)
+        if (res.rowCount !== 1) {
+          throw new Error(
+            `Expected to update 1 row in ${target}, matched ${res.rowCount ?? 0}; changes rolled back`,
+          )
+        }
+        updatedRows += 1
+      }
+      await this.#client.query('COMMIT')
+      return { updatedRows }
+    } catch (error) {
+      await this.#client.query('ROLLBACK').catch(() => undefined)
+      throw error
+    }
   }
 
   async #setTimeout(requested: number): Promise<void> {

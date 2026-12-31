@@ -5,7 +5,7 @@
 import { Worker } from 'node:worker_threads'
 import type { ConnectionConfig } from '../common/config'
 import type { Driver, QueryCursor, QueryOptions, Row, Session } from '../common/driver'
-import type { ColumnTree } from '../common/schema'
+import type { ColumnTree, RowUpdate, TableEditInfo } from '../common/schema'
 import type { ThreadOp, ThreadOps, ThreadReply } from './thread'
 
 const THREAD_URL = new URL('./thread.ts', import.meta.url)
@@ -90,6 +90,19 @@ class SqliteSession implements Session {
 
   async listColumns(): Promise<ColumnTree> {
     return this.thread().call('listColumns', {})
+  }
+
+  async tableEditInfo(schema: string | undefined, table: string): Promise<TableEditInfo | null> {
+    return this.thread().call('tableEditInfo', { schema, table })
+  }
+
+  async applyUpdates(
+    schema: string,
+    table: string,
+    primaryKey: string[],
+    updates: RowUpdate[],
+  ): Promise<{ updatedRows: number }> {
+    return this.thread().call('applyUpdates', { schema, table, primaryKey, updates })
   }
 
   /** Ends the thread once `timeoutMs` has passed; the returned function clears that timer. */

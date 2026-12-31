@@ -99,6 +99,36 @@ export type OpenDocumentResult =
   | { status: 'opened'; path: string; workspaceName: string }
   | { status: 'choose-workspace'; workspaces: WorkspaceChoice[] }
 
+/** Editing metadata attached to a single-table SELECT result when the user can edit cells. D1 */
+export interface QueryEditContext {
+  schema: string
+  table: string
+  primaryKey: string[]
+  /** Column indices in `QueryResult.columns` corresponding to `primaryKey`. */
+  keyColumnIndices: number[]
+  /** Column indices in `QueryResult.columns` that cannot be edited inline (blobs, computed cols). */
+  readOnlyColumns: number[]
+}
+
+/** One cell edit in the grid draft, keyed by result row index and column name. */
+export interface PendingCellEdit {
+  row: number
+  column: string
+  value: string | null
+}
+
+/** One column fuzzy filter entered in the grid header. G2 */
+export interface ColumnFilter {
+  column: string
+  value: string
+}
+
+/** Response of `table.editContext`: either an editable table context or why editing is unavailable. */
+export interface TableEditContextResult {
+  editable?: QueryEditContext
+  reason?: string
+}
+
 /** One statement's rows, cut off at the row limit when `truncated`. */
 export interface QueryResult {
   columns: string[]
@@ -172,6 +202,45 @@ declare module 'orca' {
     }
     /** The document closed: forget the rows its last run kept. */
     'query.release': { input: { documentId: string }; output: Record<string, never> }
+    /** Inspects whether the document's last single-table query result can be edited inline. D1 */
+    'table.editContext': {
+      input: { ref: string; sql: string; documentId: string }
+      output: TableEditContextResult
+    }
+    /** Builds a SQL preview for pending cell edits on the document's last query result. D2 */
+    'table.previewUpdates': {
+      input: {
+        ref: string
+        documentId: string
+        schema: string
+        table: string
+        primaryKey: string[]
+        edits: PendingCellEdit[]
+      }
+      output: { sql: string }
+    }
+    /** Applies pending cell edits inside a transaction on the document's last query result. D1, D2 */
+    'table.applyUpdates': {
+      input: {
+        ref: string
+        documentId: string
+        schema: string
+        table: string
+        primaryKey: string[]
+        edits: PendingCellEdit[]
+      }
+      output: { updatedRows: number }
+    }
+    /** Runs a server-side column fuzzy filter over the document's base SELECT query. G2 */
+    'table.filterQuery': {
+      input: {
+        ref: string
+        sql: string
+        documentId: string
+        filters: ColumnFilter[]
+      }
+      output: QueryResult
+    }
   }
   interface PluginPanelEvents {
     'connections.changed': Record<string, never>

@@ -1,10 +1,11 @@
 // Runs a statement through the driver interface: cursor up to the row limit, cancel, timeout, and
 // the full values of the rows it returned. Q3, G1, G3
 import { randomUUID } from 'node:crypto'
-import type { QueryOptions, Session } from '../drivers'
+import type { QueryOptions, RowUpdate, Session, TableEditInfo } from '../drivers'
 import { formatSize } from '../drivers'
-import type { CellValue, QueryResult } from '../protocol'
+import type { CellValue, PendingCellEdit, QueryResult, TableEditContextResult } from '../protocol'
 import { hasOwnLimit } from './own-limit'
+import { singleTableTarget } from './single-table'
 
 /** A worker answer is at most 1 MiB, so no setting can ask for more rows than this. */
 export const RESULT_CEILING_ROWS = 5000
@@ -48,6 +49,23 @@ export interface QueryEngine {
   /** Stops the document's running query; does nothing when none runs. */
   cancel(documentId: string): Promise<void>
   cell(documentId: string, row: number, column: number): CellValue
+  editContext(session: Session, sql: string, documentId: string): Promise<TableEditContextResult>
+  previewUpdates(
+    session: Session,
+    documentId: string,
+    schema: string,
+    table: string,
+    primaryKey: string[],
+    edits: PendingCellEdit[],
+  ): string
+  applyUpdates(
+    session: Session,
+    documentId: string,
+    schema: string,
+    table: string,
+    primaryKey: string[],
+    edits: PendingCellEdit[],
+  ): Promise<{ updatedRows: number }>
   release(documentId: string): void
 }
 
@@ -76,34 +94,148 @@ function cutToAnswer(text: string): CellValue {
   return { text: cut, cut: true }
 }
 
+interface KeptResult {
+  columns: string[]
+  rows: unknown[][]
+}
+
 /** Full values by document, least recently run first, for the documents run most recently. */
 function createKeptValues(): {
-  replace(documentId: string, rows: unknown[][]): void
-  get(documentId: string): unknown[][] | undefined
+  replace(documentId: string, kept: KeptResult): void
+  get(documentId: string): KeptResult | undefined
   drop(documentId: string): void
 } {
-  const rowsByDocument = new Map<string, unknown[][]>()
+  const byDocument = new Map<string, KeptResult>()
   return {
-    replace(documentId, rows) {
-      rowsByDocument.set(documentId, rows)
-      for (const oldest of rowsByDocument.keys()) {
-        if (rowsByDocument.size <= KEPT_DOCUMENTS) break
-        rowsByDocument.delete(oldest)
+    replace(documentId, kept) {
+      byDocument.set(documentId, kept)
+      for (const oldest of byDocument.keys()) {
+        if (byDocument.size <= KEPT_DOCUMENTS) break
+        byDocument.delete(oldest)
       }
     },
-    get: (documentId) => rowsByDocument.get(documentId),
-    drop: (documentId) => void rowsByDocument.delete(documentId),
+    get: (documentId) => byDocument.get(documentId),
+    drop: (documentId) => void byDocument.delete(documentId),
   }
 }
 
-function readCell(rows: unknown[][] | undefined, row: number, column: number): CellValue {
-  if (!rows) throw new Error('The result is no longer available: run the query again.')
-  const cells = rows[row]
+function readCell(kept: KeptResult | undefined, row: number, column: number): CellValue {
+  if (!kept) throw new Error('The result is no longer available: run the query again.')
+  const cells = kept.rows[row]
   if (!cells || column < 0 || column >= cells.length) {
     throw new Error(`No such cell: row ${row}, column ${column}`)
   }
   const text = fullText(cells[column])
   return text === null ? { text: null, cut: false } : cutToAnswer(text)
+}
+
+const BINARY_TYPE = /\b(?:bytea|blob|tinyblob|mediumblob|longblob|binary|varbinary)\b/i
+
+function resolveEditContext(info: TableEditInfo, resultColumns: string[]): TableEditContextResult {
+  if (!info.canUpdate) {
+    return { reason: 'Read-only: no UPDATE permission on this table' }
+  }
+  if (info.primaryKey.length === 0) {
+    return { reason: 'Read-only: table has no primary key' }
+  }
+
+  const counts = new Map<string, number>()
+  for (const name of resultColumns) counts.set(name, (counts.get(name) ?? 0) + 1)
+
+  const keyColumnIndices: number[] = []
+  for (const pk of info.primaryKey) {
+    if (counts.get(pk) !== 1) {
+      return { reason: 'Read-only: include all primary key columns unambiguously to edit inline' }
+    }
+    keyColumnIndices.push(resultColumns.indexOf(pk))
+  }
+
+  const colMap = new Map(info.columns.map((c) => [c.name, c]))
+  const readOnlyColumns: number[] = []
+  for (let i = 0; i < resultColumns.length; i++) {
+    const name = resultColumns[i]
+    const meta = name !== undefined ? colMap.get(name) : undefined
+    if (!meta || (counts.get(name ?? '') ?? 0) !== 1 || BINARY_TYPE.test(meta.type)) {
+      readOnlyColumns.push(i)
+    }
+  }
+
+  return {
+    editable: {
+      schema: info.schema,
+      table: info.table,
+      primaryKey: info.primaryKey,
+      keyColumnIndices,
+      readOnlyColumns,
+    },
+  }
+}
+
+function buildRowUpdates(
+  kept: KeptResult | undefined,
+  primaryKey: string[],
+  edits: PendingCellEdit[],
+): RowUpdate[] {
+  if (!kept) throw new Error('The result is no longer available: run the query again.')
+  if (primaryKey.length === 0) throw new Error('Cannot update rows without a primary key')
+  const keyIndices = primaryKey.map((pk) => {
+    const index = kept.columns.indexOf(pk)
+    if (index === -1) throw new Error(`Primary key column "${pk}" is missing from the result`)
+    return index
+  })
+
+  const grouped = new Map<number, Map<string, string | null>>()
+  for (const edit of edits) {
+    if (edit.row < 0 || edit.row >= kept.rows.length) {
+      throw new Error(`No such row: ${edit.row}`)
+    }
+    let rowEdits = grouped.get(edit.row)
+    if (!rowEdits) {
+      rowEdits = new Map()
+      grouped.set(edit.row, rowEdits)
+    }
+    rowEdits.set(edit.column, edit.value)
+  }
+
+  const updates: RowUpdate[] = []
+  for (const [rowIndex, changesMap] of grouped) {
+    const row = kept.rows[rowIndex]
+    if (!row) continue
+    const keyValues = keyIndices.map((idx) => row[idx])
+    const changes = [...changesMap.entries()].map(([column, value]) => ({ column, value }))
+    if (changes.length > 0) updates.push({ keyValues, changes })
+  }
+  return updates
+}
+
+function sqlLiteral(value: unknown): string {
+  if (value === null || value === undefined) return 'NULL'
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value)
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE'
+  return `'${String(value).replaceAll("'", "''")}'`
+}
+
+function formatPreviewSql(
+  session: Session,
+  schema: string,
+  table: string,
+  primaryKey: string[],
+  updates: RowUpdate[],
+): string {
+  if (updates.length === 0) return ''
+  const target = `${session.quoteIdent(schema)}.${session.quoteIdent(table)}`
+  const lines = ['BEGIN;']
+  for (const update of updates) {
+    const setPart = update.changes
+      .map((c) => `${session.quoteIdent(c.column)} = ${sqlLiteral(c.value)}`)
+      .join(', ')
+    const wherePart = primaryKey
+      .map((pk, i) => `${session.quoteIdent(pk)} = ${sqlLiteral(update.keyValues[i])}`)
+      .join(' AND ')
+    lines.push(`UPDATE ${target} SET ${setPart} WHERE ${wherePart};`)
+  }
+  lines.push('COMMIT;')
+  return lines.join('\n')
 }
 
 export function createQueryEngine(): QueryEngine {
@@ -117,7 +249,7 @@ export function createQueryEngine(): QueryEngine {
       running.set(documentId, { session, queryId })
       try {
         const { result, full } = await runStatement(session, sql, rowLimit, { queryId, timeoutMs })
-        values.replace(documentId, full)
+        values.replace(documentId, { columns: result.columns, rows: full })
         return result
       } finally {
         if (running.get(documentId)?.queryId === queryId) running.delete(documentId)
@@ -128,6 +260,23 @@ export function createQueryEngine(): QueryEngine {
       if (query) await query.session.cancel(query.queryId)
     },
     cell: (documentId, row, column) => readCell(values.get(documentId), row, column),
+    async editContext(session, sql, documentId) {
+      const kept = values.get(documentId)
+      if (!kept || kept.columns.length === 0) return {}
+      const target = singleTableTarget(sql)
+      if (!target) return {}
+      const info = await session.tableEditInfo(target.schema, target.table)
+      if (!info) return {}
+      return resolveEditContext(info, kept.columns)
+    },
+    previewUpdates(session, documentId, schema, table, primaryKey, edits) {
+      const updates = buildRowUpdates(values.get(documentId), primaryKey, edits)
+      return formatPreviewSql(session, schema, table, primaryKey, updates)
+    },
+    async applyUpdates(session, documentId, schema, table, primaryKey, edits) {
+      const updates = buildRowUpdates(values.get(documentId), primaryKey, edits)
+      return session.applyUpdates(schema, table, primaryKey, updates)
+    },
     release: values.drop,
   }
 }
